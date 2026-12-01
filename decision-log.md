@@ -1,6 +1,6 @@
 # 实验室报修跟踪 · 决策日志
 
-小组确认了产品简报中的第一版范围、退回规则和两条验收路径。D-001 至 D-005 来自课程项目对话。D-006 至 D-015 记录委托给智能体的架构和评审取舍，判断主体逐条标明。目前可核实的人工否决或实质修正有 2 条（D-004、D-005），距讲义要求的 5 条还差 3 条，由组员在实际做出决定后补记。
+小组确认了产品简报中的第一版范围、退回规则和两条验收路径。D-001 至 D-005 来自课程项目对话；D-006 至 D-015 记录架构与评审取舍；D-016 至 D-018 为 D-011 至 D-015 核验收尾阶段的人工否决与边界修正记录。目前可核实的人工否决或实质修正共 5 条（D-004、D-005、D-016、D-017、D-018），总计 18 条决策记录，满足讲义第 33、36 页要求。
 
 D-011 至 D-015 的本轮代码核查、补充回归和复跑命令见 [D-011 至 D-015 验证记录](_bmad-output/implementation-artifacts/d011-d015-verification.md)。该记录区分已有实现与本轮新增工作，不新增或代填人工决策。
 
@@ -126,6 +126,26 @@ D-011 至 D-015 的本轮代码核查、补充回归和复跑命令见 [D-011 �
 - **结果**　工单写入口在身份解析外层捕获该锁异常，并返回 503。
 - **事后验证**　文件库测试分别持有普通写锁与排他锁，断言 HTTP 响应及最终工单和事件快照。
 
-## 待补的人工决策
+## D-016 · 否决继续使用数据库会话存储回执，改用会话绑定签名 Cookie
 
-组员实际作出取舍后，逐条填写触发环节、AI 原建议、人工判断与依据、改动产物和事后验证。可从真实评审、现场演示或修复验证中记录。
+- **触发**　D-011 收尾评审与真实文件库锁故障复现。
+- **智能体原建议**　延续 Django 默认数据库 `SessionStorage` 存放报修/操作成功提示，或在提交后捕获并忽略会话保存异常。
+- **人工介入与依据**　陈欣源否决该方案，依据 `NFR-1`（事务提交边界）、`NFR-2`（切换账号与会话隔离）及 `ADR-002`（保持 SQLite 写事务短小）。数据库会话在工单事务提交后仍会写库，锁竞争下会导致已完成业务返回 HTTP 400/500，而直接吞异常会掩盖其他会话错误。
+- **结果**　改用绑定当前登录会话的签名 Cookie 存储（`accounts/message_storage.py` 的 `SessionBoundCookieStorage`），在 `lab_repair/settings.py` 切换 `MESSAGE_STORAGE`，业务提交后不再额外写数据库会话。
+- **事后验证**　`accounts.test_messages.ReceiptStorageTests`（11 项测试，含 `test_receipt_needs_no_session_save_and_is_consumed`、`test_unread_cookie_is_rejected_after_account_switch_or_relogin`）及 `repairs.test_file_database` 提交后写锁/排他锁回归全部通过。
+
+## D-017 · 否决强制拒绝无提交标识的旧请求，保留兼容并限定防重作用域
+
+- **触发**　D-012 防重验证与史诗 1 复盘跟进项核查。
+- **智能体原建议**　按史诗 1 复盘行动项建议，修改业务代码强制要求所有新建报修 HTTP POST 请求必须携带 `submission_id`，缺少标识则一律拒绝。
+- **人工介入与依据**　陈欣源否决在收尾阶段一刀切改动业务入口，依据 `FR-1`（正常报修流程可用性）与 `ADR-005`（防止稳定阶段引入不必要的接口破坏性变更）。正常浏览器表单均会自动生成 UUID 提交标识，应重点核查“不同报修人使用相同标识互不冲突”及“无效格式标识不写入”，同时保留对无标识旧提交入口的兼容并在验证文档明示边界。
+- **结果**　不改动原有业务代码和数据库迁移，在 `repairs/tests.py` 新增作用域与无效标识回归测试，并在 [D-011 至 D-015 验证记录](_bmad-output/implementation-artifacts/d011-d015-verification.md) 中明确防重适用边界。
+- **事后验证**　`test_submission_id_is_scoped_to_reporter` 与 `test_invalid_submission_id_does_not_write_and_keeps_report` 通过，且 `test_same_form_retry_creates_only_one_ticket_and_event` 及文件库并发重试回归通过。
+
+## D-018 · 修正排他锁 503 页面的草稿回显策略，区分锁粒度边界
+
+- **触发**　D-014 与 D-015 真实文件库锁故障核验（`BEGIN IMMEDIATE` vs `BEGIN EXCLUSIVE`）。
+- **智能体原建议**　要求所有 HTTP 503 错误页统一回显用户提交的 POST 草稿内容，便于用户复制重填。
+- **人工介入与依据**　陈欣源实质修正该策略，依据 `NFR-1`（故障态数据与状态一致性）、`NFR-2`（身份与权限校验前置）及 `ADR-002`（SQLite 锁异常边界）。在 `BEGIN EXCLUSIVE` 排他锁下，请求在进入工单表单校验与身份解析前即被锁阻断；此时回显未经服务端认证与表单校验的 POST 数据存在越权与脏输入风险，因此仅在普通写锁（已完成身份与表单校验）下回显有效草稿，排他锁下返回通用 503。
+- **结果**　保持 `repairs/views.py` 中 `_handle_locked_database` 位于 `login_required` 外层返回通用 503 的设计，在 `repairs/test_file_database.py` 补充六个写入口分别在普通写锁与排他锁下的验证。
+- **事后验证**　`repairs.test_file_database.FileDatabaseConcurrencyTests.test_concurrent_outcomes_and_failed_writes`（含 `_verify_locked_write_endpoints`）及 `repairs/test_workflow.py` 中 `test_conflict_draft_is_escaped_and_has_recovery_link` 均通过，全表快照在锁故障前后保持一致。
