@@ -1,0 +1,185 @@
+diff --git a/lab_repair/urls.py b/lab_repair/urls.py
+index fee00ec..5427581 100644
+--- a/lab_repair/urls.py
++++ b/lab_repair/urls.py
+@@ -14,6 +14,7 @@ urlpatterns = [
+     path('repairs/mine/', my_tickets, name='my-tickets'),
+     path('repairs/<int:ticket_id>/', ticket_detail, name='ticket-detail'),
+     path('repairs/<int:ticket_id>/claim/', claim_repair, name='claim-repair'),
++    path('repairs/<int:ticket_id>/submit/', update_ticket, {'operation': 'submit'}, name='repair-submit'),
+     path('repairs/<int:ticket_id>/close/', update_ticket, {'operation': 'close'}, name='repair-close'),
+     path('repairs/<int:ticket_id>/return/', update_ticket, {'operation': 'return'}, name='repair-return'),
+ ]
+diff --git a/repairs/services.py b/repairs/services.py
+index 91f0e9b..100caf1 100644
+--- a/repairs/services.py
++++ b/repairs/services.py
+@@ -74,6 +74,21 @@ def claim_ticket(*, ticket_id, handler, expected_version):
+         )
+ 
+ 
++def submit_for_confirmation(*, ticket_id, actor, expected_version, content):
++    with _ticket_transaction():
++        if not is_handler(actor):
++            raise PermissionDenied
++        owned = tickets_assigned_to(actor).filter(pk=ticket_id)
++        if not owned.exists():
++            raise PermissionDenied
++        _change_ticket(
++            owned.filter(status=Ticket.Status.IN_PROGRESS), ticket_id=ticket_id,
++            expected_version=expected_version, actor=actor,
++            action=TicketEvent.Action.SUBMITTED, status=Ticket.Status.AWAITING_CONFIRMATION,
++            content=content,
++        )
++
++
+ def confirm_closed(*, ticket_id, actor, expected_version):
+     _resolve_confirmation(
+         ticket_id=ticket_id, actor=actor, expected_version=expected_version,
+diff --git a/repairs/templates/repairs/ticket_detail.html b/repairs/templates/repairs/ticket_detail.html
+index 58d667f..7013fb5 100644
+--- a/repairs/templates/repairs/ticket_detail.html
++++ b/repairs/templates/repairs/ticket_detail.html
+@@ -41,6 +41,9 @@
+     <p><a href="{% url 'my-tickets' %}">返回我提交的工单</a></p>
+   {% endif %}
+   {% if is_handler and ticket.assignee_id == user.pk %}
++    {% if ticket.status == ticket.Status.IN_PROGRESS %}
++      {% include "repairs/ticket_action_form.html" with action_name="repair-submit" note_label="处理结果" button_text="提交报修人验收" %}
++    {% endif %}
+     <p><a href="{% url 'handler-assigned' %}">返回我接下的工单</a></p>
+   {% elif is_handler and ticket.status == ticket.Status.PENDING and ticket.assignee_id is None %}
+     <form method="post" action="{% url 'claim-repair' ticket.pk %}">
+diff --git a/repairs/tests.py b/repairs/tests.py
+index a0d2d3d..57f40f6 100644
+--- a/repairs/tests.py
++++ b/repairs/tests.py
+@@ -538,3 +538,110 @@ class ClaimTicketTests(TestCase):
+             original.status, original.assignee_id, original.version, original.updated_at,
+         ))
+         self.assertEqual(current.events.count(), event_count)
++
++class SubmitForConfirmationTests(TestCase):
++    @classmethod
++    def setUpTestData(cls):
++        users = get_user_model().objects
++        cls.reporter = users.create_user(username='accept_reporter')
++        cls.handler = users.create_user(username='accept_handler')
++        cls.other = users.create_user(username='accept_other')
++        Group.objects.create(name=HANDLER_GROUP).user_set.add(cls.handler, cls.other)
++        cls.ticket = create_ticket(
++            reporter=cls.reporter, device_name='打印机', location='公共区', description='卡纸',
++        )
++        from .services import claim_ticket
++        claim_ticket(ticket_id=cls.ticket.pk, handler=cls.handler, expected_version=1)
++        cls.ticket.refresh_from_db()
++
++    def setUp(self):
++        self.url = reverse('repair-submit', args=[self.ticket.pk])
++        self.detail_url = reverse('ticket-detail', args=[self.ticket.pk])
++        self.client.force_login(self.handler)
++        self.payload = {'version': self.ticket.version, 'content': '已清理卡纸\n测试打印正常 <script>alert(1)</script>'}
++
++    def assert_unchanged(self):
++        current = Ticket.objects.get(pk=self.ticket.pk)
++        self.assertEqual((current.status, current.version, current.updated_at, current.assignee_id), (
++            self.ticket.status, self.ticket.version, self.ticket.updated_at, self.handler.pk,
++        ))
++        self.assertEqual(current.events.count(), 2)
++
++    def test_submit_and_reporter_acceptance(self):
++        self.assertContains(self.client.get(self.detail_url), f'action="{self.url}"')
++        self.assertRedirects(self.client.post(self.url, self.payload), self.detail_url)
++        current = Ticket.objects.get(pk=self.ticket.pk)
++        self.assertEqual(current.status, Ticket.Status.AWAITING_CONFIRMATION)
++        self.assertEqual(current.version, self.ticket.version + 1)
++        self.assertEqual(current.assignee_id, self.handler.pk)
++        self.assertGreaterEqual(current.updated_at, self.ticket.updated_at)
++        event = current.events.get(action=TicketEvent.Action.SUBMITTED)
++        self.assertEqual((event.actor, event.content, event.version, event.occurred_at), (
++            self.handler, self.payload['content'], current.version, current.updated_at,
++        ))
++        self.assertNotContains(self.client.get(self.detail_url), f'action="{self.url}"')
++        self.client.force_login(self.reporter)
++        detail = self.client.get(self.detail_url)
++        self.assertContains(detail, escape(self.payload['content']))
++        self.assertContains(detail, reverse('repair-close', args=[current.pk]))
++        self.assertRedirects(self.client.post(reverse('repair-close', args=[current.pk]), {
++            'version': current.version,
++        }), self.detail_url)
++        current.refresh_from_db()
++        self.assertEqual(current.status, Ticket.Status.CLOSED)
++
++    def test_only_current_handler_can_submit(self):
++        for actor in (self.reporter, self.other):
++            self.client.force_login(actor)
++            self.assertEqual(self.client.post(self.url, self.payload).status_code, 403)
++            self.assert_unchanged()
++        self.handler.groups.clear()
++        self.client.force_login(self.handler)
++        self.assertEqual(self.client.post(self.url, self.payload).status_code, 403)
++        self.assert_unchanged()
++
++    def test_required_result_and_version(self):
++        for content in ('', '  \n', 'x' * 4001):
++            self.assertEqual(self.client.post(self.url, {**self.payload, 'content': content}).status_code, 400)
++            self.assert_unchanged()
++        self.assertEqual(self.client.post(self.url, {'content': '修好了'}).status_code, 400)
++        self.assert_unchanged()
++        response = self.client.post(self.url, {**self.payload, 'version': self.ticket.version + 1})
++        self.assertContains(response, escape(self.payload['content']), status_code=409)
++        self.assert_unchanged()
++
++    def test_duplicate_and_wrong_status_do_not_write(self):
++        self.client.post(self.url, self.payload)
++        self.assertEqual(self.client.post(self.url, self.payload).status_code, 409)
++        current = Ticket.objects.get(pk=self.ticket.pk)
++        self.assertEqual(self.client.post(self.url, {**self.payload, 'version': current.version}).status_code, 409)
++        self.assertEqual(current.events.count(), 3)
++        self.assertEqual(Ticket.objects.get(pk=current.pk).version, current.version)
++
++    def test_login_post_and_csrf_required(self):
++        self.assertEqual(self.client.get(self.url).status_code, 405)
++        browser = Client(enforce_csrf_checks=True)
++        browser.force_login(self.handler)
++        self.assertEqual(browser.post(self.url, self.payload).status_code, 403)
++        self.client.logout()
++        self.assertEqual(self.client.post(self.url, self.payload).status_code, 302)
++        self.assert_unchanged()
++
++    def test_event_failure_rolls_back_submission(self):
++        with patch('repairs.services.TicketEvent.objects.create', side_effect=IntegrityError('failed')):
++            with self.assertRaises(IntegrityError):
++                self.client.post(self.url, self.payload)
++        self.assert_unchanged()
++
++    def test_return_allows_another_submission(self):
++        self.client.post(self.url, self.payload)
++        self.client.force_login(self.reporter)
++        self.client.post(reverse('repair-return', args=[self.ticket.pk]), {
++            'version': self.ticket.version + 1, 'content': '仍然卡纸',
++        })
++        self.client.force_login(self.handler)
++        self.assertContains(self.client.get(self.detail_url), f'action="{self.url}"')
++        self.assertRedirects(self.client.post(self.url, {
++            'version': self.ticket.version + 2, 'content': '更换滚轮后测试正常',
++        }), self.detail_url)
++        self.assertEqual(self.ticket.events.filter(action=TicketEvent.Action.SUBMITTED).count(), 2)
+diff --git a/repairs/views.py b/repairs/views.py
+index e6f4dfb..9e09f18 100644
+--- a/repairs/views.py
++++ b/repairs/views.py
+@@ -17,11 +17,12 @@ from .models import NOTE_LIMIT
+ from .queries import ticket_list_page, tickets_reported_by, tickets_visible_to
+ from .services import (
+     TicketWriteConflict, TicketWriteUnavailable, claim_ticket,
+-    confirm_closed, create_ticket, is_sqlite_lock_error, return_for_repair,
++    confirm_closed, create_ticket, is_sqlite_lock_error, return_for_repair, submit_for_confirmation,
+ )
+ 
+ 
+ TICKET_ACTIONS = {
++    'submit': (TicketNoteForm, submit_for_confirmation, '已提交给报修人验收。'),
+     'close': (TicketVersionForm, confirm_closed, '工单已关闭。'),
+     'return': (TicketNoteForm, return_for_repair, '已退回原负责人继续处理。'),
+ }

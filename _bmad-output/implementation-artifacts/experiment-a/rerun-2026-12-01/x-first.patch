@@ -1,0 +1,268 @@
+diff --git a/lab_repair/urls.py b/lab_repair/urls.py
+index fee00ec..27bfec4 100644
+--- a/lab_repair/urls.py
++++ b/lab_repair/urls.py
+@@ -15,5 +15,6 @@ urlpatterns = [
+     path('repairs/<int:ticket_id>/', ticket_detail, name='ticket-detail'),
+     path('repairs/<int:ticket_id>/claim/', claim_repair, name='claim-repair'),
+     path('repairs/<int:ticket_id>/close/', update_ticket, {'operation': 'close'}, name='repair-close'),
++    path('repairs/<int:ticket_id>/progress/', update_ticket, {'operation': 'progress'}, name='repair-progress'),
+     path('repairs/<int:ticket_id>/return/', update_ticket, {'operation': 'return'}, name='repair-return'),
+ ]
+diff --git a/repairs/services.py b/repairs/services.py
+index 91f0e9b..87aa1ac 100644
+--- a/repairs/services.py
++++ b/repairs/services.py
+@@ -1,13 +1,13 @@
+ import sqlite3
+ from contextlib import contextmanager
+ 
+-from django.core.exceptions import PermissionDenied
++from django.core.exceptions import PermissionDenied, ValidationError
+ from django.db import OperationalError, transaction
+ from django.utils import timezone
+ 
+ from accounts.roles import is_handler
+ 
+-from .models import Ticket, TicketEvent
++from .models import NOTE_LIMIT, Ticket, TicketEvent
+ from .queries import tickets_assigned_to, tickets_pending_assignment, tickets_reported_by
+ 
+ 
+@@ -74,6 +74,24 @@ def claim_ticket(*, ticket_id, handler, expected_version):
+         )
+ 
+ 
++def append_progress(*, ticket_id, actor, expected_version, content=None):
++    if not isinstance(content, str) or not content.strip() or len(content) > NOTE_LIMIT:
++        raise ValidationError('请填写不超过 4000 字符的处理进度。')
++    if type(expected_version) is not int or not 1 <= expected_version <= 2**63 - 2:
++        raise ValidationError('工单版本无效。')
++    with _ticket_transaction():
++        if not is_handler(actor):
++            raise PermissionDenied
++        owned = tickets_assigned_to(actor).filter(pk=ticket_id)
++        if not owned.exists():
++            raise PermissionDenied
++        _change_ticket(
++            owned.filter(status=Ticket.Status.IN_PROGRESS), ticket_id=ticket_id,
++            expected_version=expected_version, actor=actor,
++            action=TicketEvent.Action.PROGRESS, content=content,
++        )
++
++
+ def confirm_closed(*, ticket_id, actor, expected_version):
+     _resolve_confirmation(
+         ticket_id=ticket_id, actor=actor, expected_version=expected_version,
+diff --git a/repairs/templates/repairs/ticket_detail.html b/repairs/templates/repairs/ticket_detail.html
+index 58d667f..0108a1e 100644
+--- a/repairs/templates/repairs/ticket_detail.html
++++ b/repairs/templates/repairs/ticket_detail.html
+@@ -19,6 +19,16 @@
+     <dt>最近更新时间</dt>
+     <dd><time datetime="{{ ticket.updated_at|date:'Y-m-d\TH:i:sO' }}">{{ ticket.updated_at|date:"Y-m-d H:i:s" }}</time></dd>
+   </dl>
++  {% if latest_progress %}
++    <section aria-labelledby="latest-progress-heading">
++      <h2 id="latest-progress-heading">最新进度</h2>
++      <p class="event-content">{{ latest_progress.content }}</p>
++      <p>记录时间：{% include "repairs/event_time.html" with event=latest_progress %}</p>
++    </section>
++  {% endif %}
++  {% if is_handler and ticket.assignee_id == user.pk and ticket.status == ticket.Status.IN_PROGRESS %}
++    {% include "repairs/ticket_action_form.html" with action_name="repair-progress" note_label="处理进度" button_text="追加处理进度" %}
++  {% endif %}
+   {% if events %}
+     <section aria-labelledby="ticket-history-heading">
+       <h2 id="ticket-history-heading">处理历史</h2>
+diff --git a/repairs/tests.py b/repairs/tests.py
+index a0d2d3d..09edaee 100644
+--- a/repairs/tests.py
++++ b/repairs/tests.py
+@@ -538,3 +538,151 @@ class ClaimTicketTests(TestCase):
+             original.status, original.assignee_id, original.version, original.updated_at,
+         ))
+         self.assertEqual(current.events.count(), event_count)
++
++
++class AppendProgressTests(TestCase):
++    @classmethod
++    def setUpTestData(cls):
++        from .services import claim_ticket
++        users = get_user_model().objects
++        cls.reporter = users.create_user(username='progress_reporter')
++        cls.handler = users.create_user(username='progress_handler')
++        cls.other_handler = users.create_user(username='progress_other')
++        group = Group.objects.create(name=HANDLER_GROUP)
++        group.user_set.add(cls.handler, cls.other_handler)
++        cls.ticket = create_ticket(reporter=cls.reporter, device_name='打印机', location='公共区', description='卡纸')
++        claim_ticket(ticket_id=cls.ticket.pk, handler=cls.handler, expected_version=1)
++        cls.ticket.refresh_from_db()
++
++    def setUp(self):
++        self.url = reverse('repair-progress', args=[self.ticket.pk])
++        self.detail_url = reverse('ticket-detail', args=[self.ticket.pk])
++        self.client.force_login(self.handler)
++
++    def snapshot(self):
++        return (Ticket.objects.filter(pk=self.ticket.pk).values().get(), list(
++            self.ticket.events.values()))
++
++    def test_repeated_progress_preserves_assignment_and_records_session_identity_and_time(self):
++        for version, content in ((2, '已取出卡纸'), (3, '  正在检查进纸口  ')):
++            now = timezone.now() + timedelta(seconds=version)
++            with patch('repairs.services.timezone') as clock:
++                clock.now.return_value = now
++                response = self.client.post(self.url, {
++                    'version': version, 'content': content, 'actor': self.reporter.pk,
++                    'assignee': self.other_handler.pk, 'status': 'closed',
++                    'updated_at': '2000-01-01', 'occurred_at': '2000-01-01',
++                })
++            self.assertRedirects(response, self.detail_url)
++            current = Ticket.objects.get(pk=self.ticket.pk)
++            self.assertEqual((current.status, current.assignee, current.version, current.updated_at), (
++                Ticket.Status.IN_PROGRESS, self.handler, version + 1, now))
++            event = current.events.get(version=version + 1)
++            self.assertEqual((event.action, event.actor, event.content, event.occurred_at), (
++                TicketEvent.Action.PROGRESS, self.handler, content, now))
++        self.client.force_login(self.reporter)
++        detail = self.client.get(self.detail_url)
++        self.assertEqual([e.version for e in detail.context['events']], [1, 2, 3, 4])
++        self.assertEqual(detail.context['latest_progress'].content, '  正在检查进纸口  ')
++        history = detail.content.decode().split('aria-labelledby="ticket-history-heading"', 1)[1].split('</section>', 1)[0]
++        self.assertLess(history.index('已取出卡纸'), history.index('正在检查进纸口'))
++        self.assertContains(detail, '记录时间：')
++        self.assertNotContains(detail, f'action="{self.url}"')
++
++    def test_unauthorized_users_and_removed_handler_leave_everything_unchanged(self):
++        before = self.snapshot()
++        for actor in (self.other_handler, self.reporter, self.handler):
++            if actor == self.handler:
++                actor.groups.clear()
++            self.client.force_login(actor)
++            self.assertEqual(self.client.post(self.url, {'version': 2, 'content': '进度'}).status_code, 403)
++            self.assertEqual(self.snapshot(), before)
++
++    def test_stale_version_and_non_processing_states_conflict(self):
++        for status in Ticket.Status.values:
++            Ticket.objects.filter(pk=self.ticket.pk).update(status=status)
++            before = self.snapshot()
++            version = 1 if status == Ticket.Status.IN_PROGRESS else 2
++            response = self.client.post(self.url, {'version': version, 'content': '进度'})
++            self.assertContains(response, '请刷新详情', status_code=409)
++            self.assertEqual(self.snapshot(), before)
++
++    def test_invalid_inputs_rejected_and_maximum_preserved(self):
++        before = self.snapshot()
++        for payload in ({'version': 2}, {'version': 2, 'content': ' \t\n'},
++                        {'version': 2, 'content': '长' * 4001},
++                        *({'version': v, 'content': '进度'} for v in ('', 'bad', 0, -1, 2**63 - 1))):
++            self.assertEqual(self.client.post(self.url, payload).status_code, 400)
++            self.assertEqual(self.snapshot(), before)
++        content = ' ' + '长' * 3998 + ' '
++        self.assertRedirects(self.client.post(self.url, {'version': 2, 'content': content}), self.detail_url)
++        self.assertEqual(self.ticket.events.get(version=3).content, content)
++
++    def test_service_validates_content_and_version(self):
++        from django.core.exceptions import ValidationError
++        from .services import append_progress
++        before = self.snapshot()
++        for content in (None, '', ' \n', '长' * 4001, 123):
++            with self.assertRaises(ValidationError):
++                append_progress(ticket_id=self.ticket.pk, actor=self.handler, expected_version=2, content=content)
++        for version in (None, True, '2', 0, 2**63 - 1):
++            with self.assertRaises(ValidationError):
++                append_progress(ticket_id=self.ticket.pk, actor=self.handler, expected_version=version, content='进度')
++        self.assertEqual(self.snapshot(), before)
++
++    def test_entry_protection_and_form_visibility(self):
++        before = self.snapshot()
++        self.assertContains(self.client.get(self.detail_url), f'action="{self.url}"')
++        self.assertEqual(self.client.get(self.url).status_code, 405)
++        browser = Client(enforce_csrf_checks=True)
++        browser.force_login(self.handler)
++        self.assertEqual(browser.post(self.url, {'version': 2, 'content': '进度'}).status_code, 403)
++        self.client.logout()
++        self.assertRedirects(self.client.post(self.url), f"{reverse('login')}?next={self.url}")
++        self.assertEqual(self.snapshot(), before)
++
++    def test_insert_failure_and_lock_error_roll_back_summary_and_history(self):
++        before = self.snapshot()
++        with patch('repairs.services.TicketEvent.objects.create', side_effect=IntegrityError('insert failed')):
++            with self.assertRaises(IntegrityError):
++                self.client.post(self.url, {'version': 2, 'content': '进度'})
++        self.assertEqual(self.snapshot(), before)
++        cause = sqlite3.OperationalError('database is locked')
++        cause.sqlite_errorcode = sqlite3.SQLITE_BUSY
++        error = OperationalError('database is locked')
++        error.__cause__ = cause
++        with patch('repairs.services.TicketEvent.objects.create', side_effect=error):
++            response = self.client.post(self.url, {'version': 2, 'content': '进度'})
++        self.assertContains(response, '请稍后重试', status_code=503)
++        self.assertEqual(self.snapshot(), before)
++
++    def test_latest_progress_is_escaped_uses_event_time_and_respects_read_version(self):
++        from .services import append_progress, confirm_closed
++        content = '<script>alert("progress")</script>'
++        progress_time = datetime(2026, 11, 9, 8, tzinfo=UTC)
++        closed_time = progress_time + timedelta(hours=1)
++        with patch('repairs.services.timezone') as clock:
++            clock.now.return_value = progress_time
++            append_progress(ticket_id=self.ticket.pk, actor=self.handler, expected_version=2, content=content)
++        progress = self.ticket.events.get(version=3)
++        Ticket.objects.filter(pk=self.ticket.pk).update(status=Ticket.Status.AWAITING_CONFIRMATION)
++        with patch('repairs.services.timezone') as clock:
++            clock.now.return_value = closed_time
++            confirm_closed(ticket_id=self.ticket.pk, actor=self.reporter, expected_version=3)
++        self.client.force_login(self.reporter)
++        detail = self.client.get(self.detail_url)
++        self.assertEqual(detail.context['latest_progress'], progress)
++        self.assertContains(detail, escape(content), count=2)
++        self.assertNotContains(detail, content)
++        self.assertNotContains(detail, f'action="{self.url}"')
++        self.assertEqual(detail.context['ticket'].updated_at, closed_time)
++        self.assertEqual(progress.occurred_at, progress_time)
++        latest_section = detail.content.decode().split('aria-labelledby="latest-progress-heading"', 1)[1].split('</section>', 1)[0]
++        recorded = timezone.localtime(progress_time)
++        self.assertIn(f'{recorded:%Y-%m-%d %H:%M:%S}', latest_section)
++        self.assertNotIn(f'{timezone.localtime(closed_time):%Y-%m-%d %H:%M:%S}', latest_section)
++        # Simulate a newer event already committed after the summary was read.
++        Ticket.objects.filter(pk=self.ticket.pk).update(version=2)
++        older = self.client.get(self.detail_url)
++        self.assertIsNone(older.context['latest_progress'])
++        self.assertEqual([e.version for e in older.context['events']], [1, 2])
+diff --git a/repairs/views.py b/repairs/views.py
+index e6f4dfb..c165916 100644
+--- a/repairs/views.py
++++ b/repairs/views.py
+@@ -13,15 +13,16 @@ from django.views.decorators.http import require_http_methods, require_POST, req
+ from accounts.roles import is_handler
+ 
+ from .forms import TicketNoteForm, TicketSubmissionForm, TicketVersionForm
+-from .models import NOTE_LIMIT
++from .models import NOTE_LIMIT, TicketEvent
+ from .queries import ticket_list_page, tickets_reported_by, tickets_visible_to
+ from .services import (
+-    TicketWriteConflict, TicketWriteUnavailable, claim_ticket,
++    TicketWriteConflict, TicketWriteUnavailable, append_progress, claim_ticket,
+     confirm_closed, create_ticket, is_sqlite_lock_error, return_for_repair,
+ )
+ 
+ 
+ TICKET_ACTIONS = {
++    'progress': (TicketNoteForm, append_progress, '处理进度已追加。'),
+     'close': (TicketVersionForm, confirm_closed, '工单已关闭。'),
+     'return': (TicketNoteForm, return_for_repair, '已退回原负责人继续处理。'),
+ }
+@@ -83,9 +84,11 @@ def ticket_detail(request, ticket_id):
+         return render(request, 'repairs/ticket_unavailable.html', status=404)
+     # 工单和历史分别查询，按已读版本截断，避免把随后提交的事件配到旧状态上。
+     events = list(ticket.events.filter(version__lte=ticket.version).select_related('actor'))
++    latest_progress = next((event for event in reversed(events) if event.action == TicketEvent.Action.PROGRESS), None)
+     return render(request, 'repairs/ticket_detail.html', {
+         'ticket': ticket, 'is_handler': handler, 'events': events,
+         'note_limit': NOTE_LIMIT,
++        'latest_progress': latest_progress,
+     })
+ 
+ 

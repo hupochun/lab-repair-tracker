@@ -1,0 +1,12 @@
+Creating test database for alias 'default'...
+............................................Not Found: /repairs/1/
+Not Found: /repairs/1/
+Not Found: /repairs/2/
+..
+----------------------------------------------------------------------
+Ran 46 tests in 4.231s
+
+OK
+Destroying test database for alias 'default'...
+Found 46 test(s).
+System check identified no issues (0 silenced).
