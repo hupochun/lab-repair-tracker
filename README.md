@@ -90,7 +90,7 @@ D-011 至 D-015 的逐项代码与测试对应、补充验证和复跑命令见 
 | --- | --- | --- |
 | 1 | 陈欣源 | 负责 D-011 至 D-015 核验，补齐防重作用域、输入边界、草稿转义与真实 SQLite 锁故障回归测试，并完善交付核查文档（[验证记录](_bmad-output/implementation-artifacts/d011-d015-verification.md)） |
 | 2 | 庄博文 | 负责需求确认与课程要求核对。选定「公共打印机卡纸」作为验收案例，指出接单后进度更新容易中断。确认第一版聚焦单实验室报修，验收失败时退回原工单并保留原负责人。核对讲义后，将故事拆分目标从 7 条调整为至少 12 条，确认以现有 PRD 作为后续设计输入。详见[决策日志 D-001 至 D-005](decision-log.md)。 |
-| 3 |  |  |
+| 3 | 汪凌志 | 负责 D-006 至 D-010 架构落实与收尾（提交 `78111ea`）：核查并收尾五条 ADR 实现；成功提示改用绑定当前登录会话的签名 Cookie 存储（[消息存储](accounts/message_storage.py)、[消息测试](accounts/test_messages.py)）；将详情历史与最新进度读取统一至查询层（[查询层](repairs/queries.py)、[视图](repairs/views.py)）；补齐同状态旧版本、无 CSRF、事件异常回滚、角色撤销、伪造身份及提交后写锁/排他锁等 16 项回归测试（[工作流测试](repairs/test_workflow.py)、[文件 SQLite 测试](repairs/test_file_database.py)）；输出[收尾规格](_bmad-output/implementation-artifacts/spec-6-10-completion.md)并同步架构文档、[决策日志](decision-log.md)、[终期复盘](retrospective.md)及[冲刺状态](_bmad-output/implementation-artifacts/sprint-status.yaml)。 |
 | 4 |  |  |
 
 ## AI 使用声明
